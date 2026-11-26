@@ -423,6 +423,7 @@ class Room {
       chat: this.chat,
       mafiaChat: meMafia || ended ? this.mafiaChat : [],
       winner: this.winner,
+      voice: !!this.voiceEnabled,
     };
   }
 }

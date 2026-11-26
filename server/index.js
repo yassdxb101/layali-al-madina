@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
 const { Room, GameError } = require('./game');
+const voice = require('./voice');
 
 const PORT = Number(process.env.PORT) || 3000;
 const cfg = {
@@ -19,7 +20,7 @@ const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss: https://*.livekit.cloud; media-src 'self' blob:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   next();
@@ -40,6 +41,7 @@ const io = new Server(server, { maxHttpBufferSize: 10_000, pingTimeout: 20000 })
 const rooms = new Map();
 
 function broadcast(room) {
+  voice.syncIfChanged(room);
   for (const p of room.players) {
     if (p.connected && p.socketId) io.to(p.socketId).emit('state', room.view(p.id));
   }
@@ -105,6 +107,7 @@ function on(socket, event, fn) {
 io.on('connection', (socket) => {
   on(socket, 'create', ({ name }) => {
     const room = new Room(newCode(), cfg, broadcast);
+    room.voiceEnabled = voice.enabled();
     rooms.set(room.code, room);
     const player = room.addPlayer(cleanName(name));
     bind(socket, room, player);
@@ -129,6 +132,22 @@ io.on('connection', (socket) => {
     bind(socket, room, player);
     broadcast(room);
     return { code: room.code };
+  });
+
+  socket.on('voice', async (payload, cb) => {
+    if (typeof cb !== 'function') cb = () => {};
+    try {
+      if (limited(socket)) return cb({ ok: false, error: 'بشوية شوية، بزاف د الطلبات.' });
+      const { room, player } = ctx(socket);
+      const channel = payload && payload.channel === 'mafia' ? 'mafia' : 'main';
+      if (!voice.enabled()) throw new GameError('الصوت ما مفعلش فهاد السيرفر.');
+      const t = await voice.issueToken(room, player, channel);
+      if (!t) throw new GameError('ما عندكش صلاحية لهاد القناة.');
+      cb({ ok: true, ...t });
+    } catch (e) {
+      if (e instanceof GameError) cb({ ok: false, error: e.message });
+      else { console.error(e); cb({ ok: false, error: 'وقع مشكل فالسيرفر.' }); }
+    }
   });
 
   on(socket, 'start', () => { const { room, player } = ctx(socket); room.start(player.id); broadcast(room); });

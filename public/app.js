@@ -127,7 +127,7 @@
 
   // ---------- session ----------
   function saveSession(s) { session = s; store.set('lam_session', JSON.stringify(s)); render(); }
-  function clearSession() { session = null; state = null; store.del('lam_session'); }
+  function clearSession() { leaveVoice(); session = null; state = null; store.del('lam_session'); }
   try { session = JSON.parse(store.get('lam_session') || 'null'); } catch { session = null; }
 
   async function tryResume() {
@@ -149,9 +149,133 @@
       if (phaseChanged) sfx.play(s.phase === 'ended' ? (s.winner === 'mafia' ? 'lose' : 'win') : s.phase);
       if (deaths(s) > deaths(prev)) sfx.play('death', phaseChanged ? 700 : 0);
     }
+    voiceSync();
     if (phaseChanged && s.phase === 'night') ui.revealRole = false;
     render();
   });
+
+  // ---------- voice chat (LiveKit) ----------
+  // Permissions are enforced by the server (phase/alive based); the client only mirrors them.
+  const voice = { main: null, mafia: null, busy: false, wantMic: true, applied: { main: null, mafia: null }, speaking: { main: new Set(), mafia: new Set() } };
+
+  function canSpeak(s, channel) {
+    if (!s || !s.you) return false;
+    const me = s.you;
+    if (channel === 'main') {
+      if (s.phase === 'night') return false;
+      if (s.phase === 'lobby' || s.phase === 'ended') return true;
+      return me.alive;
+    }
+    return s.phase === 'night' && me.alive && isMafia(me.role);
+  }
+
+  function paintSpeaking() {
+    const on = new Set([...voice.speaking.main, ...voice.speaking.mafia]);
+    document.querySelectorAll('.pcard[data-pid]').forEach((el) => el.classList.toggle('speaking', on.has(el.dataset.pid)));
+  }
+
+  async function connectChannel(channel) {
+    const r = await emit('voice', { channel });
+    if (!r.ok) return null;
+    const { Room, RoomEvent } = window.LivekitClient;
+    const room = new Room();
+    room.on(RoomEvent.TrackSubscribed, (track) => {
+      if (track.kind !== 'audio') return;
+      const el = track.attach(); el.dataset.lk = channel; el.style.display = 'none';
+      document.body.append(el);
+    });
+    room.on(RoomEvent.TrackUnsubscribed, (track) => track.detach().forEach((el) => el.remove()));
+    room.on(RoomEvent.ActiveSpeakersChanged, (sp) => { voice.speaking[channel] = new Set(sp.map((x) => x.identity)); paintSpeaking(); });
+    room.on(RoomEvent.ParticipantPermissionsChanged, (_prev, participant) => {
+      if (participant && participant.isLocal) { voice.applied[channel] = null; applyMic(); }
+    });
+    room.on(RoomEvent.Disconnected, () => {
+      if (voice[channel] === room) { voice[channel] = null; voice.applied[channel] = null; voice.speaking[channel] = new Set(); paintSpeaking(); render(); }
+    });
+    await room.connect(r.url, r.token);
+    return room;
+  }
+
+  async function applyMic() {
+    if (!state) return;
+    for (const channel of ['main', 'mafia']) {
+      const room = voice[channel];
+      if (!room) continue;
+      const want = voice.wantMic && canSpeak(state, channel);
+      if (voice.applied[channel] === want) continue;
+      voice.applied[channel] = want;
+      try {
+        await room.localParticipant.setMicrophoneEnabled(want);
+      } catch (e) {
+        voice.applied[channel] = null; // retry on the next state change / permission event
+        if (want && e && /permission|denied|NotAllowed/i.test(String(e.name || e.message))) {
+          toast('عطي الإذن للميكرو فالمتصفح باش يهضرو معاك.');
+          voice.wantMic = false; render();
+        }
+      }
+    }
+  }
+
+  async function ensureMafiaChannel() {
+    if (!voice.main || voice.mafia || voice.mafiaBusy || !state) return;
+    if (!(state.phase === 'night' && state.you && state.you.alive && isMafia(state.you.role))) return;
+    voice.mafiaBusy = true;
+    try { voice.mafia = await connectChannel('mafia'); } catch { voice.mafia = null; }
+    voice.mafiaBusy = false;
+    applyMic();
+  }
+
+  function voiceSync() {
+    if (!voice.main) return;
+    applyMic();
+    ensureMafiaChannel();
+  }
+
+  async function joinVoice() {
+    if (voice.busy || voice.main) return;
+    if (!window.LivekitClient) return toast('ما قدرناش نحملو الصوت، عاود حمل الصفحة.');
+    voice.busy = true; render();
+    try {
+      voice.main = await connectChannel('main');
+      if (!voice.main) throw new Error('no-token');
+      try { await voice.main.startAudio(); } catch { /* needs a gesture; join click counts */ }
+      voice.wantMic = true;
+      voice.applied = { main: null, mafia: null };
+      await applyMic();
+      await ensureMafiaChannel();
+    } catch {
+      toast('ما قدرناش نتصلو بالصوت، عاود جرب.');
+      leaveVoice();
+    }
+    voice.busy = false; render();
+  }
+
+  function leaveVoice() {
+    for (const ch of ['main', 'mafia']) {
+      const room = voice[ch]; voice[ch] = null; voice.speaking[ch] = new Set(); voice.applied[ch] = null;
+      if (room) try { room.disconnect(); } catch { /* ignore */ }
+    }
+    document.querySelectorAll('audio[data-lk]').forEach((el) => el.remove());
+    paintSpeaking();
+  }
+
+  function voiceBar(s) {
+    if (!s.voice) return null;
+    if (!voice.main) {
+      return h('div', { class: 'card row voicebar' },
+        h('div', { class: 'muted', style: 'flex:1' }, '🎙️ الصوت: هضرو بالصوت بدل الكتابة'),
+        h('button', { class: 'btn small', disabled: voice.busy, onclick: joinVoice }, voice.busy ? '...' : 'فعّل الصوت'));
+    }
+    const mafiaNight = s.phase === 'night' && isMafia(s.you.role);
+    const note = s.phase === 'night'
+      ? (mafiaNight && s.you.alive ? '🔪 كتهضر مع المافيا فقط' : '😴 الليل: المدينة ساكتة')
+      : (canSpeak(s, 'main') ? '🗣️ تقدر تهضر' : '👻 نتا ميت: تسمع فقط');
+    return h('div', { class: 'card row voicebar' },
+      h('div', { class: 'muted', style: 'flex:1' }, note),
+      h('button', { class: 'btn small' + (voice.wantMic ? '' : ' ghost'), onclick: () => { voice.wantMic = !voice.wantMic; voice.applied = { main: null, mafia: null }; applyMic(); render(); } },
+        voice.wantMic ? '🎙️ شاعل' : '🔇 مطفي'),
+      h('button', { class: 'btn small ghost', 'aria-label': 'خرج من الصوت', onclick: () => { leaveVoice(); render(); } }, '✖'));
+  }
 
   // ---------- views ----------
   function homeView() {
@@ -231,6 +355,7 @@
       const can = selectable && selectable(p);
       const role = p.role ? ROLE[p.role] : null;
       return h(can ? 'button' : 'div', {
+        'data-pid': p.id,
         class: ['pcard', can && 'selectable', selected === p.id && 'selected', !p.alive && 'dead', p.id === s.you.id && 'me'].filter(Boolean).join(' '),
         onclick: can ? () => onPick(p) : null, type: can ? 'button' : null,
       },
@@ -363,7 +488,9 @@
     else if (state.phase === 'ended') nodes = endedView(state);
     else nodes = gameView(state);
 
+    if (session && state && state.voice) nodes.splice(1, 0, voiceBar(state));
     $app.replaceChildren(...nodes.filter(Boolean));
+    paintSpeaking();
     if (keep) {
       const el = document.getElementById('chat-input');
       if (el) { el.focus(); try { el.setSelectionRange(keep.start, keep.end); } catch { /* ignore */ } }

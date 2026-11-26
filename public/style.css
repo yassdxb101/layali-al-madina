@@ -153,3 +153,7 @@ body.phase-day .timer { background: rgba(255,255,255,.6); }
 
 .mute { position: fixed; top: 10px; inset-inline-start: 10px; z-index: 15; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--border); background: rgba(0,0,0,.35); color: #fff; font-size: 1.1rem; cursor: pointer; }
 .role-godfather { border-color: rgba(229,72,77,.6); }
+
+.voicebar { padding: 10px 14px; }
+.pcard.speaking .avatar { box-shadow: 0 0 0 3px var(--good), 0 0 16px var(--good); }
+.pcard.speaking { border-color: var(--good); }
